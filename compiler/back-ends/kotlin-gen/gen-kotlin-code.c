@@ -877,7 +877,6 @@ void PrintAbstractKotlinOperation()
 	fprintf(src, "import kotlinx.serialization.json.Json\n");
 	fprintf(src, "import kotlinx.serialization.json.JsonObject\n");
 	fprintf(src, "import kotlin.reflect.KClass\n");
-	fprintf(src, "import java.util.Locale\n\n");
 	fprintf(src, "@Serializable\n");
 	fprintf(src, "abstract class AbstractAsnOperation<ARGUMENT_TYPE, RESULT_TYPE, ERROR_TYPE> {\n\n");
 	fprintf(src, "  @Transient\n");
@@ -888,8 +887,8 @@ void PrintAbstractKotlinOperation()
 
 	fprintf(src, "  val operationName: String\n");
 	fprintf(src, "    get() {\n");
-	fprintf(src, "        val name = javaClass.simpleName\n");
-	fprintf(src, "        return name[0].toString().lowercase(Locale.getDefault()) + name.substring(1, name.length - \"Operation\".length)\n");
+	fprintf(src, "        val name = this::class.simpleName.orEmpty()\n");
+	fprintf(src, "        return name.firstOrNull()?.lowercaseChar()?.toString().orEmpty() + name.substring(1, name.length - \"Operation\".length)\n");
 	fprintf(src, "    }\n");
 
 	fprintf(src, "  abstract val asnArgumentType: KClass<*>?\n\n");
