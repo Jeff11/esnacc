@@ -283,6 +283,8 @@ void PrintSeqKotlinDataSequenceOf(ModuleList* mods, Module* mod, TypeDef* td)
 	fprintf(src, "  constructor(vararg items: ");
 	PrintKotlinType(src, mods, mod, td->type->basicType->a.setOf);
 	fprintf(src, ") : this(items.toList())\n\n");
+	/* Wrappers are immutable value objects: reflective CloneUtil shared the instance. */
+	fprintf(src, "  fun clone(): %s = this\n\n", name);
 	fprintf(src, "}\n");
 
 	if (isCustomSerializer == 0)
@@ -326,6 +328,112 @@ void PrintSeqKotlinDataSequenceOf(ModuleList* mods, Module* mod, TypeDef* td)
 	free(serializerName);
 	fclose(src);
 	free(name);
+}
+
+/* Field categories for generated clone()/mergeFrom() emission (ESMIA-1114).
+ * Mirrors the semantics of the hand-written reflective CloneUtil/MergeUtil
+ * previously used by ProCall Android: nested SEQUENCE/SET/CHOICE fields are
+ * cloned/merged recursively, SEQUENCE OF wrapper fields are shared on clone
+ * and replaced on merge, everything else is assigned. */
+#define KOTLIN_FIELD_ASSIGN 0
+#define KOTLIN_FIELD_STRUCT 1
+#define KOTLIN_FIELD_LIST 2
+
+static int KotlinRefTargetId(Type* t)
+{
+	if (t->basicType->choiceId == BASICTYPE_LOCALTYPEREF && t->basicType->a.localTypeRef->link != NULL)
+		return t->basicType->a.localTypeRef->link->cxxTypeDefInfo->asn1TypeId;
+	if (t->basicType->choiceId == BASICTYPE_IMPORTTYPEREF && t->basicType->a.importTypeRef->link != NULL)
+		return t->basicType->a.importTypeRef->link->cxxTypeDefInfo->asn1TypeId;
+	return -1;
+}
+
+static int KotlinFieldCategory(Type* t)
+{
+	int targetId = KotlinRefTargetId(t);
+	if (targetId == BASICTYPE_SEQUENCE || targetId == BASICTYPE_SET || targetId == BASICTYPE_CHOICE)
+		return KOTLIN_FIELD_STRUCT;
+	if (t->basicType->choiceId == BASICTYPE_SEQUENCEOF || t->basicType->choiceId == BASICTYPE_SETOF)
+		return KOTLIN_FIELD_LIST;
+	return KOTLIN_FIELD_ASSIGN;
+}
+
+static void PrintKotlinCloneAndMerge(FILE* src, TypeDef* td, const char* className, int choiceFields)
+{
+	NamedType* e;
+	NamedTypeList* fields = choiceFields ? td->type->basicType->a.choice : td->type->basicType->a.sequence;
+
+	fprintf(src, "\n  fun clone(): %s = %s(\n", className, className);
+	FOR_EACH_LIST_ELMT(e, fields)
+	{
+		int category;
+		int isNullable;
+		char* szFieldName;
+		if (e->type->basicType->choiceId == BASICTYPE_EXTENSION)
+			continue;
+		category = KotlinFieldCategory(e->type);
+		isNullable = choiceFields || e->type->optional || td->type->basicType->choiceId == BASICTYPE_NULL;
+		szFieldName = Dash2UnderscoreEx(e->fieldName);
+		fprintf(src, "    %s = ", szFieldName);
+		if (category == KOTLIN_FIELD_STRUCT)
+		{
+			if (isNullable)
+				fprintf(src, "%s?.clone()", szFieldName);
+			else
+				fprintf(src, "%s.clone()", szFieldName);
+		}
+		else if (category == KOTLIN_FIELD_LIST && KotlinFieldCategory(e->type->basicType->a.setOf) == KOTLIN_FIELD_STRUCT)
+		{
+			fprintf(src, "%s.map { it.clone() }", szFieldName);
+		}
+		else
+		{
+			fprintf(src, "%s", szFieldName);
+		}
+		fprintf(src, ",\n");
+		free(szFieldName);
+	}
+	fprintf(src, "  )\n\n");
+
+	fprintf(src, "  fun mergeFrom(other: %s) {\n", className);
+	FOR_EACH_LIST_ELMT(e, fields)
+	{
+		int category;
+		int isNullable;
+		char* szFieldName;
+		if (e->type->basicType->choiceId == BASICTYPE_EXTENSION)
+			continue;
+		category = KotlinFieldCategory(e->type);
+		isNullable = choiceFields || e->type->optional || td->type->basicType->choiceId == BASICTYPE_NULL;
+		szFieldName = Dash2UnderscoreEx(e->fieldName);
+		if (category == KOTLIN_FIELD_STRUCT)
+		{
+			if (isNullable)
+			{
+				fprintf(src, "    other.%s?.let { otherValue ->\n", szFieldName);
+				fprintf(src, "      val currentValue = %s\n", szFieldName);
+				fprintf(src, "      if (currentValue != null)\n");
+				fprintf(src, "        currentValue.mergeFrom(otherValue)\n");
+				fprintf(src, "      else\n");
+				fprintf(src, "        %s = otherValue\n", szFieldName);
+				fprintf(src, "    }\n");
+			}
+			else
+			{
+				fprintf(src, "    %s.mergeFrom(other.%s)\n", szFieldName, szFieldName);
+			}
+		}
+		else if (isNullable)
+		{
+			fprintf(src, "    %s = other.%s ?: %s\n", szFieldName, szFieldName, szFieldName);
+		}
+		else
+		{
+			fprintf(src, "    %s = other.%s\n", szFieldName, szFieldName);
+		}
+		free(szFieldName);
+	}
+	fprintf(src, "  }\n");
 }
 
 void PrintSeqKotlinDataSequence(ModuleList* mods, Module* mod, TypeDef* td)
@@ -401,6 +509,7 @@ void PrintSeqKotlinDataSequence(ModuleList* mods, Module* mod, TypeDef* td)
 		fprintf(src, "\n) {\n");
 	}
 	handleDeprecatedSequenceKotlin(src, mod, td);
+	PrintKotlinCloneAndMerge(src, td, name, 0);
 	fprintf(src, "}\n");
 	fclose(src);
 	free(name);
@@ -447,6 +556,7 @@ void PrintKotlinChoiceDefCode(ModuleList* mods, Module* mod, TypeDef* td)
 	}
 	fprintf(src, "\n) {\n\n");
 	handleDeprecatedSequenceKotlin(src, mod, td);
+	PrintKotlinCloneAndMerge(src, td, name, 1);
 	fprintf(src, "}\n");
 	fclose(src);
 	free(name);
